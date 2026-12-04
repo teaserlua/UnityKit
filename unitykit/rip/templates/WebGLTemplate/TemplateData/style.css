@@ -1,0 +1,11 @@
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+#unity-container { position: fixed; inset: 0; }
+#unity-canvas { width: 100%; height: 100%; display: block; background: #000; outline: none; }
+#unity-loading-bar { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(420px, 80vw);
+  text-align: center; font: 14px/1.4 system-ui, sans-serif; color: #ddd; }
+#unity-title { font-size: 20px; margin-bottom: 14px; color: #fff; }
+#unity-progress-bar-empty { height: 6px; border-radius: 3px; background: #2a2a2a; overflow: hidden; }
+#unity-progress-bar-full { width: 0%; height: 100%; background: #e8e8e8; transition: width .2s; }
+#unity-credit { margin-top: 12px; font-size: 12px; color: #888; }
+#unity-credit a { color: #aaa; }
+#unity-warning { position: absolute; left: 50%; top: 5%; transform: translate(-50%); background: white; padding: 10px; display: none; }
