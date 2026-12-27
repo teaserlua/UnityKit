@@ -48,7 +48,7 @@ pub fn is_imm(k: OpKind) -> bool {
         | OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32to64)
 }
 
-/// (kind, number, size): g = general, h = AH..BH, x = XMM, y = YMM
+/// (kind, number, size): g = general, h = AH..BH, m = MMX, x = XMM, y = YMM
 pub fn reg_info(r: Register) -> Option<(char, u32, u32)> {
     use Register::*;
     const G64: [Register; 16] = [RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15];
@@ -61,6 +61,8 @@ pub fn reg_info(r: Register) -> Option<(char, u32, u32)> {
     for (i, x) in G8.iter().enumerate() { if *x == r { return Some(('g', i as u32, 1)); } }
     for (i, x) in [AH, CH, DH, BH].iter().enumerate() { if *x == r { return Some(('h', i as u32, 1)); } }
     let n = r as u32;
+    const MMX: [Register; 8] = [MM0, MM1, MM2, MM3, MM4, MM5, MM6, MM7];
+    for (i, x) in MMX.iter().enumerate() { if *x == r { return Some(('m', i as u32, 8)); } }
     if n >= XMM0 as u32 && n <= XMM15 as u32 { return Some(('x', n - XMM0 as u32, 16)); }
     if n >= YMM0 as u32 && n <= YMM15 as u32 { return Some(('y', n - YMM0 as u32, 32)); }
     Option::None
@@ -244,6 +246,14 @@ impl<'a> Func<'a> {
         let (k, n, _) = self.reg(self.ins.op_register(i))?;
         if k != 'x' {
             return un("ymm");
+        }
+        Ok(n)
+    }
+
+    pub fn mmx(&self, i: u32) -> R<u32> {
+        let (k, n, _) = self.reg(self.ins.op_register(i))?;
+        if k != 'm' {
+            return un("not an MMX register");
         }
         Ok(n)
     }

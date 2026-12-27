@@ -1,22 +1,16 @@
-// x87 floating point: the Rust form of x87.py (the register stack lives in the CPU struct as doubles).
+// x87 floating point: the Rust form of x87.py (the register stack lives in CPU as doubles).
 use iced_x86::{OpKind, Register};
 
 use crate::func::{Func, Unsup, R};
 
-fn un<T>(s: &str) -> R<T> {
-    Err(Unsup(s.into()))
-}
+fn un<T>(s: &str) -> R<T> { Err(Unsup(s.into())) }
 
-fn st(i: u32) -> String {
-    format!("FST_({i})")
-}
+fn st(i: u32) -> String { format!("rt_x87_get(c, {i})") }
 
 fn sti(f: &Func, k: u32) -> R<u32> {
     let r = f.ins.op_register(k) as u32;
     let s0 = Register::ST0 as u32;
-    if r >= s0 && r <= Register::ST7 as u32 {
-        return Ok(r - s0);
-    }
+    if r >= s0 && r <= Register::ST7 as u32 { return Ok(r - s0); }
     un("x87 operand")
 }
 
@@ -38,7 +32,7 @@ fn mem_int(f: &Func) -> R<String> {
         2 => Ok(format!("(double)(int16_t)LD16({a})")),
         4 => Ok(format!("(double)(int32_t)LD32({a})")),
         8 => Ok(format!("(double)(int64_t)LD64({a})")),
-        _ => un("KeyError"),
+        _ => un("x87 integer size"),
     }
 }
 
@@ -81,49 +75,42 @@ pub fn has(m: &str) -> bool {
 }
 
 fn arith(f: &mut Func, op: &str, pop: bool, integer: bool) -> R<()> {
-    let (d, s) = if f.ins.op_kind(0) == OpKind::Memory {
-        (st(0), if integer { mem_int(f)? } else { mem_float(f)? })
+    let (di, s) = if f.ins.op_kind(0) == OpKind::Memory {
+        (0, if integer { mem_int(f)? } else { mem_float(f)? })
     } else {
-        (st(sti(f, 0)?), st(sti(f, 1)?))
+        (sti(f, 0)?, st(sti(f, 1)?))
     };
+    let d = st(di);
     let e = match op {
         "ADD" => "d_ + s_", "SUB" => "d_ - s_", "SUBR" => "s_ - d_", "MUL" => "d_ * s_", "DIV" => "d_ / s_", _ => "s_ / d_",
     };
-    f.emit(format!("{{ double s_ = {s}, d_ = {d}; {d} = {e}; }}"));
-    if pop {
-        f.emit("fpop(c);");
-    }
+    f.emit(format!("{{ double s_ = {s}, d_ = {d}; rt_x87_set(c, {di}, {e}); }}"));
+    if pop { f.emit("fpop(c);"); }
     Ok(())
 }
 
 fn cmp_src(f: &Func) -> R<String> {
-    if f.ins.op_count() == 0 {
-        return Ok(st(1));
-    }
+    if f.ins.op_count() == 0 { return Ok(st(1)); }
     let k = f.ins.op_count() - 1;
-    if f.ins.op_kind(k) == OpKind::Memory {
-        return mem_float(f);
-    }
+    if f.ins.op_kind(k) == OpKind::Memory { return mem_float(f); }
     Ok(st(sti(f, k)?))
 }
 
 pub fn op(f: &mut Func, m: &str) -> R<()> {
     let ins = f.ins;
-    if let Some((op, pop, integer)) = arith_of(m) {
-        return arith(f, op, pop, integer);
-    }
+    if let Some((op, pop, integer)) = arith_of(m) { return arith(f, op, pop, integer); }
     if let Some(c) = CONSTS.iter().find(|c| c.0 == m) {
         f.emit(format!("fpush(c, {});", c.1));
         return Ok(());
     }
     if let Some(u) = UNARY.iter().find(|c| c.0 == m) {
         let e = u.1.replace("{0}", &st(0));
-        f.emit(format!("{} = {e}; c->fsw &= ~0x400u;", st(0)));
+        f.emit(format!("rt_x87_set(c, 0, {e}); c->fsw &= ~0x400u;"));
         return Ok(());
     }
     if let Some(c) = FCMOV.iter().find(|c| c.0 == m) {
         let s = sti(f, 1)?;
-        f.emit(format!("if ({}(&F)) {} = {};", c.1, st(0), st(s)));
+        f.emit(format!("if ({}(&F)) rt_x87_set(c, 0, {});", c.1, st(s)));
         return Ok(());
     }
     match m {
@@ -154,12 +141,8 @@ pub fn op(f: &mut Func, m: &str) -> R<()> {
         }
         "FILD" => { let v = mem_int(f)?; f.emit(format!("fpush(c, {v});")); }
         "FST" | "FSTP" => {
-            if ins.op_kind(0) == OpKind::Memory {
-                store_float(f, &st(0))?;
-            } else {
-                let s = sti(f, 0)?;
-                f.emit(format!("{} = {};", st(s), st(0)));
-            }
+            if ins.op_kind(0) == OpKind::Memory { store_float(f, &st(0))?; }
+            else { let s = sti(f, 0)?; f.emit(format!("rt_x87_set(c, {s}, {});", st(0))); }
             if m == "FSTP" { f.emit("fpop(c);"); }
         }
         "FIST" | "FISTP" | "FISTTP" => {
@@ -171,26 +154,26 @@ pub fn op(f: &mut Func, m: &str) -> R<()> {
         }
         "FXCH" => {
             let i = if ins.op_count() > 1 { sti(f, 1)? } else { 1 };
-            f.emit(format!("{{ double t_ = {}; {} = {}; {} = t_; }}", st(0), st(0), st(i), st(i)));
+            f.emit(format!("rt_x87_xchg(c, {i});"));
         }
         "FTST" => f.emit(format!("fcom(c, {}, 0.0);", st(0))),
         "FXAM" => f.emit("fxam(c);"),
-        "FPTAN" => f.emit(format!("{} = tan({}); fpush(c, 1.0); c->fsw &= ~0x400u;", st(0), st(0))),
-        "FSINCOS" => f.emit(format!("{{ double v_ = {}; {} = sin(v_); fpush(c, cos(v_)); c->fsw &= ~0x400u; }}", st(0), st(0))),
-        "FPATAN" => f.emit(format!("{} = atan2({}, {}); fpop(c);", st(1), st(1), st(0))),
-        "FYL2X" => f.emit(format!("{} = {} * log2({}); fpop(c);", st(1), st(1), st(0))),
-        "FYL2XP1" => f.emit(format!("{} = {} * log2({} + 1.0); fpop(c);", st(1), st(1), st(0))),
-        "FSCALE" => f.emit(format!("{} = ldexp({}, (int)trunc({}));", st(0), st(0), st(1))),
-        "FPREM" => f.emit(format!("{} = fmod({}, {}); c->fsw &= ~0x400u;", st(0), st(0), st(1))),
-        "FPREM1" => f.emit(format!("{} = remainder({}, {}); c->fsw &= ~0x400u;", st(0), st(0), st(1))),
-        "FXTRACT" => f.emit(format!("{{ int e_; double m_ = frexp({}, &e_); {} = (double)(e_ - 1); fpush(c, m_ * 2.0); }}", st(0), st(0))),
-        "FINCSTP" => f.emit("fpop(c);"),
-        "FDECSTP" => f.emit("c->ftop = (c->ftop - 1) & 7;"),
-        "FFREE" => {}
+        "FPTAN" => f.emit(format!("{{ double v_ = {}; rt_x87_set(c, 0, tan(v_)); fpush(c, 1.0); c->fsw &= ~0x400u; }}", st(0))),
+        "FSINCOS" => f.emit(format!("{{ double v_ = {}; rt_x87_set(c, 0, sin(v_)); fpush(c, cos(v_)); c->fsw &= ~0x400u; }}", st(0))),
+        "FPATAN" => f.emit(format!("{{ double a_ = {}, b_ = {}; rt_x87_set(c, 1, atan2(a_, b_)); fpop(c); }}", st(1), st(0))),
+        "FYL2X" => f.emit(format!("{{ double a_ = {}, b_ = {}; rt_x87_set(c, 1, a_ * log2(b_)); fpop(c); }}", st(1), st(0))),
+        "FYL2XP1" => f.emit(format!("{{ double a_ = {}, b_ = {}; rt_x87_set(c, 1, a_ * log2(b_ + 1.0)); fpop(c); }}", st(1), st(0))),
+        "FSCALE" => f.emit(format!("{{ double a_ = {}, b_ = {}; rt_x87_set(c, 0, ldexp(a_, (int)trunc(b_))); }}", st(0), st(1))),
+        "FPREM" => f.emit(format!("{{ double a_ = {}, b_ = {}; rt_x87_set(c, 0, fmod(a_, b_)); c->fsw &= ~0x400u; }}", st(0), st(1))),
+        "FPREM1" => f.emit(format!("{{ double a_ = {}, b_ = {}; rt_x87_set(c, 0, remainder(a_, b_)); c->fsw &= ~0x400u; }}", st(0), st(1))),
+        "FXTRACT" => f.emit(format!("{{ int e_; double m_ = frexp({}, &e_); rt_x87_set(c, 0, (double)(e_ - 1)); fpush(c, m_ * 2.0); }}", st(0))),
+        "FINCSTP" => f.emit("rt_x87_inctop(c);"),
+        "FDECSTP" => f.emit("rt_x87_dectop(c);"),
+        "FFREE" => { let i = sti(f, 0)?; f.emit(format!("rt_x87_free(c, {i});")); }
         "FLDCW" => { let a = f.addr()?; f.emit(format!("c->fcw = (uint32_t)LD16({a});")); }
         "FNSTCW" | "FSTCW" => f.wr(0, "c->fcw")?,
         "FNSTSW" | "FSTSW" => f.wr(0, "fstsw(c)")?,
-        "FNINIT" | "FINIT" => f.emit("c->ftop = 0; c->fsw = 0; c->fcw = 0x27F;"),
+        "FNINIT" | "FINIT" => f.emit("rt_x87_init(c);"),
         "FNCLEX" | "FCLEX" => f.emit("c->fsw &= 0x7F00u;"),
         "FNSTENV" | "FSTENV" => { let a = f.addr()?; f.emit(format!("rt_fnstenv(c, {a});")); }
         "FLDENV" => { let a = f.addr()?; f.emit(format!("rt_fldenv(c, {a});")); }

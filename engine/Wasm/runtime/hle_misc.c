@@ -119,6 +119,11 @@ void hle_X3DAudioCalculate(CPU*); void hle_X3DAudioInitialize(CPU*);
 GuestFn hle_by_ordinal(const char* dll, const char* name)
 {
     if (!dll || !name) return NULL;
+    /* steam_api64.dll's ordinal table lives in hle_steam_generated.c; delegate
+       before the generic paths so steam_api imports by number work here too. */
+    GuestFn hle_steam_by_ordinal(const char* dll, const char* name);
+    GuestFn steam = hle_steam_by_ordinal(dll, name);
+    if (steam) return steam;
     for (size_t i = 0; i < sizeof late / sizeof *late; i++) if (!strcmp(name, late[i].name)) return late[i].fn;
     char d[16] = { 0 };
     for (int i = 0; i < 15 && dll[i]; i++) d[i] = (char)(dll[i] >= 'A' && dll[i] <= 'Z' ? dll[i] + 32 : dll[i]);

@@ -83,8 +83,11 @@ static int jit_h_call(DX* d, uint64_t target)
 {
     unsigned ck = (unsigned)((target * 0x9E3779B97F4A7C15ull) >> 48);
     JitFn* f = jcache[ck].start == target ? jcache[ck].f : NULL;
-    if (!f || !f->fn || d->depth > 190 || memcmp(G2H(target), f->head, 16)) { jit_cnt[1]++; return do_call(d, target); }
-    jit_cnt[0]++;
+    if (!f || !f->fn || d->depth > 190 || memcmp(G2H(target), f->head, 16)) {
+        if (dyn_profile_enabled()) jit_cnt[1]++;
+        return do_call(d, target);
+    }
+    if (dyn_profile_enabled()) jit_cnt[0]++;
     CPU* c = d->c;
     push64(d, d->ip);
     /* only the fields a frame's code and the interpreter read before writing (a whole memset, and a hash lookup of the
@@ -108,7 +111,7 @@ static int jit_h_block(DX* d);
 static int jit_tail(CPU* c, DX* d, uint64_t t);
 static int jit_h_ret(DX* d)
 {
-    jit_cnt[3]++;
+    if (dyn_profile_enabled()) jit_cnt[3]++;
     uint64_t x = LD64(d->c->r[4]);
     d->c->r[4] += 8;
     int r = do_ret(d, x);
@@ -138,8 +141,8 @@ void jit_step_report(char* out, int cap)
 }
 static int jit_h_step(DX* d)                                                         /* d->ip: the instruction */
 {
-    jit_cnt[2]++;
-    {
+    if (dyn_profile_enabled()) {
+        jit_cnt[2]++;
         uint32_t k = (uint32_t)LD32(d->ip);
         unsigned h = (k * 2654435761u) >> 23;
         for (int j = 0; j < 512; j++, h = (h + 1) & 511) {
@@ -156,7 +159,7 @@ static int jit_h_block(DX* d);
 static int jit_tail(CPU* c, DX* d, uint64_t t);
 static int jit_h_jump(DX* d, uint64_t t)
 {
-    jit_cnt[4]++;
+    if (dyn_profile_enabled()) jit_cnt[4]++;
     if (rt_static_target(t)) { TEST_FLAGS_OUT(); rt_call(d->c, t); return DONE; }   /* a tail call into translated code */
     dyn_unwind(d->c, t);
     d->ip = t;
@@ -1289,7 +1292,7 @@ static JitEntry jit_translate(JitFn* f)
     if (log) host_log("[jit] %llx: %d instructions in %d blocks, %d left to the interpreter, %d bytes of wasm -> %s",
                       (unsigned long long)start, n, nblk, untranslated, m.n, idx ? "ok" : "failed");
     free(m.b); free(ins);
-    if (idx) { jit_stats[0]++; jit_stats[1] += (uint64_t)n; jit_stats[2] += (uint64_t)untranslated; }
+    if (idx && dyn_profile_enabled()) { jit_stats[0]++; jit_stats[1] += (uint64_t)n; jit_stats[2] += (uint64_t)untranslated; }
     return idx ? (JitEntry)(uintptr_t)idx : NULL;
 }
 
@@ -1318,7 +1321,7 @@ static int jit_enter(CPU* c, DX* d)
         if (!f->fn) { f->calls = -1; return JIT_NONE; }
     }
     d->jf = f;
-    jit_cnt[5]++;
+    if (dyn_profile_enabled()) jit_cnt[5]++;
     return f->fn(c, d, (uint32_t)(uintptr_t)MEM);
 }
 /* an indirect jump out of the function being run: Mono's trampolines (IMT, delegate invoke...) end with jmp to the

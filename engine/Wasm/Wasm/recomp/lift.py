@@ -28,6 +28,8 @@ for i, n in enumerate(["AH", "CH", "DH", "BH"]):
 for i in range(16):
     REG[getattr(I.Register, f"XMM{i}")] = ("x", i, 16)
     REG[getattr(I.Register, f"YMM{i}")] = ("y", i, 32)
+for i in range(8):
+    REG[getattr(I.Register, f"MM{i}")] = ("m", i, 8)
 
 IMM = {OK.IMMEDIATE8, OK.IMMEDIATE8_2ND, OK.IMMEDIATE16, OK.IMMEDIATE32, OK.IMMEDIATE64,
        OK.IMMEDIATE8TO16, OK.IMMEDIATE8TO32, OK.IMMEDIATE8TO64, OK.IMMEDIATE32TO64}
@@ -840,6 +842,12 @@ class Func:
         k, n, _ = self.reg(self.ins.op_register(i))
         if k != "x":
             raise Unsupported("ymm")
+        return n
+
+    def mmx(self, i):
+        k, n, _ = self.reg(self.ins.op_register(i))
+        if k != "m":
+            raise Unsupported("not an MMX register")
         return n
 
     def xsrc(self, i, sz=None):

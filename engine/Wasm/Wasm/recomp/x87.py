@@ -1,4 +1,4 @@
-"""x87 floating point (32-bit code): the register stack lives in the CPU struct as doubles (MSVC sets 53-bit precision)."""
+"""x87 state helpers with MMX/x87 physical-register alias tracking."""
 import iced_x86 as I
 
 from .lift import MN, OK, RN, Func, Unsupported
@@ -7,7 +7,7 @@ ST_IDX = {getattr(I.Register, f"ST{i}"): i for i in range(8)}
 
 
 def st(i):
-    return f"FST_({i})"
+    return f"rt_x87_get(c, {i})"
 
 
 def _sti(f, k):
@@ -17,7 +17,7 @@ def _sti(f, k):
     return ST_IDX[r]
 
 
-def _mem_float(f, k=0):
+def _mem_float(f):
     n = I.MemorySizeInfo(f.ins.memory_size).size
     a = f.addr()
     if n == 4:
@@ -32,7 +32,12 @@ def _mem_float(f, k=0):
 def _mem_int(f):
     n = I.MemorySizeInfo(f.ins.memory_size).size
     a = f.addr()
-    return {2: f"(double)(int16_t)LD16({a})", 4: f"(double)(int32_t)LD32({a})", 8: f"(double)(int64_t)LD64({a})"}[n]
+    try:
+        return {2: f"(double)(int16_t)LD16({a})",
+                4: f"(double)(int32_t)LD32({a})",
+                8: f"(double)(int64_t)LD64({a})"}[n]
+    except KeyError as exc:
+        raise Unsupported("x87 integer size") from exc
 
 
 def _store_float(f, v):
@@ -48,11 +53,55 @@ def _store_float(f, v):
         raise Unsupported("x87 size")
 
 
+CONST = {
+    "FLDZ": "0.0", "FLD1": "1.0", "FLDPI": "3.14159265358979323846",
+    "FLDL2E": "1.44269504088896340736", "FLDL2T": "3.32192809488736234787",
+    "FLDLG2": "0.30102999566398119521", "FLDLN2": "0.69314718055994530942",
+}
+ARITH = {
+    "ADD": "{d} + {s}", "SUB": "{d} - {s}", "SUBR": "{s} - {d}",
+    "MUL": "{d} * {s}", "DIV": "{d} / {s}", "DIVR": "{s} / {d}",
+}
+UNARY = {
+    "FCHS": "-{0}", "FABS": "fabs({0})", "FSQRT": "sqrt({0})",
+    "FSIN": "sin({0})", "FCOS": "cos({0})", "FRNDINT": "frnd(c, {0})",
+    "F2XM1": "expm1({0} * 0.69314718055994530942)",
+}
+FCMOV = {
+    "FCMOVB": "CC_B", "FCMOVE": "CC_E", "FCMOVBE": "CC_BE", "FCMOVU": "CC_P",
+    "FCMOVNB": "CC_AE", "FCMOVNE": "CC_NE", "FCMOVNBE": "CC_A", "FCMOVNU": "CC_NP",
+}
+
+
+def _arith(f, ins, op, pop, integer=False):
+    if ins.op_kind(0) == OK.MEMORY:
+        di, src = 0, (_mem_int(f) if integer else _mem_float(f))
+    else:
+        di, src = _sti(f, 0), st(_sti(f, 1))
+    dst = st(di)
+    expr = ARITH[op].format(d="d_", s="s_")
+    f.emit(f"{{ double s_ = {src}, d_ = {dst}; rt_x87_set(c, {di}, {expr}); }}")
+    if pop:
+        f.emit("fpop(c);")
+
+
+def _cmp_src(f, ins):
+    if ins.op_count == 0:
+        return st(1)
+    k = ins.op_count - 1
+    return _mem_float(f) if ins.op_kind(k) == OK.MEMORY else st(_sti(f, k))
+
+
+def _bind(name, fn):
+    setattr(Func, "op_" + name, lambda self, ins, fn=fn: fn(self, ins))
+
+
 def op_FLD(f, ins):
     if ins.op_kind(0) == OK.MEMORY:
         f.emit(f"fpush(c, {_mem_float(f)});")
     else:
-        f.emit(f"{{ double v_ = {st(_sti(f, 0))}; fpush(c, v_); }}")
+        src = st(_sti(f, 0))
+        f.emit(f"{{ double v_ = {src}; fpush(c, v_); }}")
 
 
 def op_FILD(f, ins):
@@ -63,7 +112,8 @@ def _fst(f, ins, pop):
     if ins.op_kind(0) == OK.MEMORY:
         _store_float(f, st(0))
     else:
-        f.emit(f"{st(_sti(f, 0))} = {st(0)};")
+        dst = _sti(f, 0)
+        f.emit(f"rt_x87_set(c, {dst}, {st(0)});")
     if pop:
         f.emit("fpop(c);")
 
@@ -78,8 +128,8 @@ def op_FSTP(f, ins):
 
 def _fist(f, ins, pop, trunc=False):
     n = I.MemorySizeInfo(ins.memory_size).size
-    v = f"fist(c, {st(0)}, {n * 8}, {1 if trunc else 0})"
-    f.emit(f"ST{n * 8}({f.addr()}, {v});")
+    value = f"fist(c, {st(0)}, {n * 8}, {1 if trunc else 0})"
+    f.emit(f"ST{n * 8}({f.addr()}, {value});")
     if pop:
         f.emit("fpop(c);")
 
@@ -96,43 +146,9 @@ def op_FISTTP(f, ins):
     _fist(f, ins, True, True)
 
 
-CONST = {"FLDZ": "0.0", "FLD1": "1.0", "FLDPI": "3.14159265358979323846", "FLDL2E": "1.44269504088896340736",
-         "FLDL2T": "3.32192809488736234787", "FLDLG2": "0.30102999566398119521", "FLDLN2": "0.69314718055994530942"}
-
-
-def op_const(f, ins):
-    f.emit(f"fpush(c, {CONST[MN[ins.mnemonic]]});")
-
-
-ARITH = {"ADD": "{d} + {s}", "SUB": "{d} - {s}", "SUBR": "{s} - {d}", "MUL": "{d} * {s}", "DIV": "{d} / {s}", "DIVR": "{s} / {d}"}
-
-
-def _arith(f, ins, op, pop, integer=False):
-    if ins.op_kind(0) == OK.MEMORY:
-        d, s = st(0), (_mem_int(f) if integer else _mem_float(f))
-    else:
-        d, s = st(_sti(f, 0)), st(_sti(f, 1))
-    f.emit(f"{{ double s_ = {s}, d_ = {d}; {d} = {ARITH[op].format(d='d_', s='s_')}; }}")
-    if pop:
-        f.emit("fpop(c);")
-
-
-def _make_arith(op, pop, integer):
-    return lambda f, ins: _arith(f, ins, op, pop, integer)
-
-
 def op_FXCH(f, ins):
-    i = _sti(f, 1) if ins.op_count > 1 else 1
-    f.emit(f"{{ double t_ = {st(0)}; {st(0)} = {st(i)}; {st(i)} = t_; }}")
-
-
-def _cmp_src(f, ins):
-    if ins.op_count == 0:
-        return st(1)
-    k = ins.op_count - 1
-    if ins.op_kind(k) == OK.MEMORY:
-        return _mem_float(f)
-    return st(_sti(f, k))
+    index = _sti(f, 1) if ins.op_count > 1 else 1
+    f.emit(f"rt_x87_xchg(c, {index});")
 
 
 def _fcom(f, ins, pops, integer=False):
@@ -156,60 +172,58 @@ def op_FXAM(f, ins):
     f.emit("fxam(c);")
 
 
-UNARY = {"FCHS": "-{0}", "FABS": "fabs({0})", "FSQRT": "sqrt({0})", "FSIN": "sin({0})", "FCOS": "cos({0})",
-         "FRNDINT": "frnd(c, {0})", "F2XM1": "expm1({0} * 0.69314718055994530942)"}
-
-
 def op_unary(f, ins):
-    f.emit(f"{st(0)} = {UNARY[MN[ins.mnemonic]].format(st(0))}; c->fsw &= ~0x400u;")
+    name = MN[ins.mnemonic]
+    expr = UNARY[name].format(st(0))
+    f.emit(f"rt_x87_set(c, 0, {expr}); c->fsw &= ~0x400u;")
 
 
 def op_FPTAN(f, ins):
-    f.emit(f"{st(0)} = tan({st(0)}); fpush(c, 1.0); c->fsw &= ~0x400u;")
+    f.emit(f"{{ double v_ = {st(0)}; rt_x87_set(c, 0, tan(v_)); fpush(c, 1.0); c->fsw &= ~0x400u; }}")
 
 
 def op_FSINCOS(f, ins):
-    f.emit(f"{{ double v_ = {st(0)}; {st(0)} = sin(v_); fpush(c, cos(v_)); c->fsw &= ~0x400u; }}")
+    f.emit(f"{{ double v_ = {st(0)}; rt_x87_set(c, 0, sin(v_)); fpush(c, cos(v_)); c->fsw &= ~0x400u; }}")
 
 
 def op_FPATAN(f, ins):
-    f.emit(f"{st(1)} = atan2({st(1)}, {st(0)}); fpop(c);")
+    f.emit(f"{{ double a_ = {st(1)}, b_ = {st(0)}; rt_x87_set(c, 1, atan2(a_, b_)); fpop(c); }}")
 
 
 def op_FYL2X(f, ins):
-    f.emit(f"{st(1)} = {st(1)} * log2({st(0)}); fpop(c);")
+    f.emit(f"{{ double a_ = {st(1)}, b_ = {st(0)}; rt_x87_set(c, 1, a_ * log2(b_)); fpop(c); }}")
 
 
 def op_FYL2XP1(f, ins):
-    f.emit(f"{st(1)} = {st(1)} * log2({st(0)} + 1.0); fpop(c);")
+    f.emit(f"{{ double a_ = {st(1)}, b_ = {st(0)}; rt_x87_set(c, 1, a_ * log2(b_ + 1.0)); fpop(c); }}")
 
 
 def op_FSCALE(f, ins):
-    f.emit(f"{st(0)} = ldexp({st(0)}, (int)trunc({st(1)}));")
+    f.emit(f"{{ double a_ = {st(0)}, b_ = {st(1)}; rt_x87_set(c, 0, ldexp(a_, (int)trunc(b_))); }}")
 
 
 def op_FPREM(f, ins):
-    f.emit(f"{st(0)} = fmod({st(0)}, {st(1)}); c->fsw &= ~0x400u;")
+    f.emit(f"{{ double a_ = {st(0)}, b_ = {st(1)}; rt_x87_set(c, 0, fmod(a_, b_)); c->fsw &= ~0x400u; }}")
 
 
 def op_FPREM1(f, ins):
-    f.emit(f"{st(0)} = remainder({st(0)}, {st(1)}); c->fsw &= ~0x400u;")
+    f.emit(f"{{ double a_ = {st(0)}, b_ = {st(1)}; rt_x87_set(c, 0, remainder(a_, b_)); c->fsw &= ~0x400u; }}")
 
 
 def op_FXTRACT(f, ins):
-    f.emit(f"{{ int e_; double m_ = frexp({st(0)}, &e_); {st(0)} = (double)(e_ - 1); fpush(c, m_ * 2.0); }}")
+    f.emit(f"{{ int e_; double m_ = frexp({st(0)}, &e_); rt_x87_set(c, 0, (double)(e_ - 1)); fpush(c, m_ * 2.0); }}")
 
 
 def op_FINCSTP(f, ins):
-    f.emit("fpop(c);")
+    f.emit("rt_x87_inctop(c);")
 
 
 def op_FDECSTP(f, ins):
-    f.emit("c->ftop = (c->ftop - 1) & 7;")
+    f.emit("rt_x87_dectop(c);")
 
 
 def op_FFREE(f, ins):
-    pass
+    f.emit(f"rt_x87_free(c, {_sti(f, 0)});")
 
 
 def op_FLDCW(f, ins):
@@ -225,7 +239,7 @@ def op_FNSTSW(f, ins):
 
 
 def op_FNINIT(f, ins):
-    f.emit("c->ftop = 0; c->fsw = 0; c->fcw = 0x27F;")
+    f.emit("rt_x87_init(c);")
 
 
 def op_FNCLEX(f, ins):
@@ -248,37 +262,26 @@ def op_FRSTOR(f, ins):
     f.emit(f"rt_frstor(c, {f.addr()});")
 
 
-FCMOV = {"FCMOVB": "CC_B", "FCMOVE": "CC_E", "FCMOVBE": "CC_BE", "FCMOVU": "CC_P",
-         "FCMOVNB": "CC_AE", "FCMOVNE": "CC_NE", "FCMOVNBE": "CC_A", "FCMOVNU": "CC_NP"}
-
-
-def op_fcmov(f, ins):
-    f.emit(f"if ({FCMOV[MN[ins.mnemonic]]}(&F)) {st(0)} = {st(_sti(f, 1))};")
-
-
-def _bind(name, fn):
-    setattr(Func, "op_" + name, lambda self, ins, fn=fn: fn(self, ins))
-
-
-for _n, _fn in list(globals().items()):
-    if _n.startswith("op_F") and callable(_fn):
-        _bind(_n[3:], _fn)
-for _n in CONST:
-    _bind(_n, op_const)
-for _n in UNARY:
-    _bind(_n, op_unary)
-for _n in FCMOV:
-    _bind(_n, op_fcmov)
+for _name, _fn in list(globals().items()):
+    if _name.startswith("op_F") and callable(_fn):
+        _bind(_name[3:], _fn)
+for _name in CONST:
+    _bind(_name, lambda f, ins, n=_name: f.emit(f"fpush(c, {CONST[n]});"))
+for _name in UNARY:
+    _bind(_name, op_unary)
+for _name, _cc in FCMOV.items():
+    _bind(_name, lambda f, ins, n=_name, cc=_cc: f.emit(
+        f"if ({cc}(&F)) rt_x87_set(c, 0, {st(_sti(f, 1))});"))
 for _op in ARITH:
-    _bind("F" + _op, _make_arith(_op, False, False))
-    _bind("F" + _op + "P", _make_arith(_op, True, False))
-    _bind("FI" + _op, _make_arith(_op, False, True))
-for _n, _p in (("FCOM", 1 - 1), ("FCOMP", 1), ("FCOMPP", 2), ("FUCOM", 0), ("FUCOMP", 1), ("FUCOMPP", 2)):
-    _bind(_n, lambda f, ins, p=_p: _fcom(f, ins, p))
-for _n, _p in (("FICOM", 0), ("FICOMP", 1)):
-    _bind(_n, lambda f, ins, p=_p: _fcom(f, ins, p, True))
-for _n, _p in (("FCOMI", 0), ("FCOMIP", 1), ("FUCOMI", 0), ("FUCOMIP", 1)):
-    _bind(_n, lambda f, ins, p=_p: _fcomi(f, ins, p))
-for _a, _b in (("FSTSW", "FNSTSW"), ("FSTCW", "FNSTCW"), ("FINIT", "FNINIT"), ("FCLEX", "FNCLEX"), ("FSTENV", "FNSTENV"),
-               ("FSAVE", "FNSAVE")):
-    setattr(Func, "op_" + _a, getattr(Func, "op_" + _b))
+    _bind("F" + _op, lambda f, ins, op=_op: _arith(f, ins, op, False, False))
+    _bind("F" + _op + "P", lambda f, ins, op=_op: _arith(f, ins, op, True, False))
+    _bind("FI" + _op, lambda f, ins, op=_op: _arith(f, ins, op, False, True))
+for _name, _pop in (("FCOM", 0), ("FCOMP", 1), ("FCOMPP", 2), ("FUCOM", 0), ("FUCOMP", 1), ("FUCOMPP", 2)):
+    _bind(_name, lambda f, ins, p=_pop: _fcom(f, ins, p))
+for _name, _pop in (("FICOM", 0), ("FICOMP", 1)):
+    _bind(_name, lambda f, ins, p=_pop: _fcom(f, ins, p, True))
+for _name, _pop in (("FCOMI", 0), ("FCOMIP", 1), ("FUCOMI", 0), ("FUCOMIP", 1)):
+    _bind(_name, lambda f, ins, p=_pop: _fcomi(f, ins, p))
+for _alias, _target in (("FSTSW", "FNSTSW"), ("FSTCW", "FNSTCW"), ("FINIT", "FNINIT"),
+                        ("FCLEX", "FNCLEX"), ("FSTENV", "FNSTENV"), ("FSAVE", "FNSAVE")):
+    setattr(Func, "op_" + _alias, getattr(Func, "op_" + _target))

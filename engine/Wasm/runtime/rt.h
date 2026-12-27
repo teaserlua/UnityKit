@@ -33,6 +33,11 @@ typedef struct CPU {
     /* x87 (32-bit guests): the register stack as doubles, top index, status and control words */
     double st[8];
     uint32_t ftop, fsw, fcw;
+    /* Physical x87/MMX register state. x87_valid_mask uses physical register bits. */
+    uint32_t x87_valid_mask;
+    uint32_t mmx_active;
+    uint32_t mmx_alias_mask;
+    uint64_t mmx_data[8];
     uint32_t df;   /* direction flag: string instructions step backwards */
     uint32_t fnline; /* -DUEW_FNTRACK_LINE: line of the last recompiled function entered (its file is found from the stack) */
     uint64_t fnloc; /* -DUEW_FNTRACK: the last recompiled function this thread entered (file << 32 | line), for the thread dump */

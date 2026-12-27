@@ -1,0 +1,17 @@
+# Build outputs
+/builds/
+**/target/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.log

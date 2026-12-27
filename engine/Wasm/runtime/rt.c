@@ -1198,22 +1198,34 @@ void rt_trap(CPU* c, uint64_t pc, const char* what)
     rt_exit(0xC0000005);
 }
 
-/* FXSAVE area: x87 control/status at +0/+2, MXCSR at +24, ST0-7 at +32, XMM0-15 at +160 */
+/* FXSAVE area: x87 control/status at +0/+2, abridged FTW at +4, MXCSR at +24,
+   logical ST0-7 at +32, and XMM0-15 at +160. */
 void rt_fxsave(CPU* c, uint64_t a)
 {
     memset(G2H(a), 0, 512);
     ST16(a, c->fcw);
     ST16(a + 2, fstsw(c));
+    /* FXSAVE stores FTW in physical register order R0..R7, not TOP order. */
+    uint8_t ftw = (uint8_t)c->x87_valid_mask;
+    ST8(a + 4, ftw);
     ST32(a + 24, c->mxcsr);
     ST32(a + 28, 0xFFFF);
-    for (int i = 0; i < 8; i++) {
-        uint64_t m; uint16_t e;
-        F80S(c->st[(c->ftop + i) & 7], &m, &e);
+    for (int i = 0; i < 8; ++i) {
+        unsigned p = (c->ftop + (unsigned)i) & 7;
+        uint64_t m;
+        uint16_t e;
+        if (c->mmx_alias_mask & (1u << p)) {
+            m = c->mmx_data[p];
+            e = 0xFFFF;
+        } else {
+            F80S(c->st[p], &m, &e);
+        }
         ST64(a + 32 + 16ull * i, m);
         ST16(a + 40 + 16ull * i, e);
     }
-    for (int i = 0; i < 16; i++) memcpy(G2H(a + 160 + 16ull * i), &c->x[i], 16);
+    for (int i = 0; i < 16; ++i) memcpy(G2H(a + 160 + 16ull * i), &c->x[i], 16);
 }
+
 void rt_fxrstor(CPU* c, uint64_t a)
 {
     c->fcw = (uint32_t)LD16(a);
@@ -1221,41 +1233,117 @@ void rt_fxrstor(CPU* c, uint64_t a)
     c->ftop = (sw >> 11) & 7;
     c->fsw = sw & ~0x3800u;
     c->mxcsr = (uint32_t)LD32(a + 24);
-    for (int i = 0; i < 8; i++) c->st[(c->ftop + i) & 7] = F80B(LD64(a + 32 + 16ull * i), LD16(a + 40 + 16ull * i));
-    for (int i = 0; i < 16; i++) memcpy(&c->x[i], G2H(a + 160 + 16ull * i), 16);
+
+    uint8_t ftw = (uint8_t)LD8(a + 4);
+    uint64_t m[8];
+    uint16_t e[8];
+    int all_mmx_markers = 1;
+    for (int i = 0; i < 8; ++i) {
+        m[i] = LD64(a + 32 + 16ull * i);
+        e[i] = (uint16_t)LD16(a + 40 + 16ull * i);
+        if (e[i] != 0xFFFF) all_mmx_markers = 0;
+    }
+
+    c->x87_valid_mask = 0;
+    c->mmx_alias_mask = 0;
+    c->mmx_active = 0;
+    /* An MMX save has TOP=0, all eight physical data-register exponent words
+       equal to FFFF, and either all tags valid (before EMMS) or all empty (after). */
+    if (c->ftop == 0 && all_mmx_markers && (ftw == 0xFF || ftw == 0)) {
+        for (int i = 0; i < 8; ++i) c->mmx_data[i] = m[i];
+        c->mmx_alias_mask = 0xFF;
+        c->x87_valid_mask = ftw;
+        c->mmx_active = ftw == 0xFF;
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            unsigned p = (c->ftop + (unsigned)i) & 7;
+            unsigned bit = 1u << p;
+            if (ftw & bit) c->x87_valid_mask |= bit;
+            if (e[i] == 0xFFFF) {
+                /* MMX aliases can coexist with an x87-written register after
+                   an x87 instruction without EMMS. Preserve each raw payload,
+                   regardless of whether FTW marks it valid or empty. */
+                c->mmx_data[p] = m[i];
+                c->mmx_alias_mask |= bit;
+            } else {
+                c->st[p] = F80B(m[i], e[i]);
+            }
+        }
+    }
+    for (int i = 0; i < 16; ++i) memcpy(&c->x[i], G2H(a + 160 + 16ull * i), 16);
 }
 
-/* 32-bit protected-mode environment (28 bytes) and FSAVE image (environment then ST0-7 as 80-bit) */
+/* 32-bit protected-mode environment (28 bytes) and FSAVE image (environment then ST0-7 as 80-bit). */
 void rt_fnstenv(CPU* c, uint64_t a)
 {
     memset(G2H(a), 0, 28);
     ST32(a, c->fcw | 0xFFFF0000u);
     ST32(a + 4, fstsw(c) | 0xFFFF0000u);
-    ST32(a + 8, 0xFFFFFFFFu);
+    ST32(a + 8, (uint32_t)rt_x87_tag_word(c) | 0xFFFF0000u);
 }
+
 void rt_fldenv(CPU* c, uint64_t a)
 {
     c->fcw = (uint32_t)LD16(a);
     uint32_t sw = (uint32_t)LD16(a + 4);
+    uint16_t tag = (uint16_t)LD16(a + 8);
     c->ftop = (sw >> 11) & 7;
     c->fsw = sw & ~0x3800u;
+    c->x87_valid_mask = 0;
+    for (unsigned p = 0; p < 8; ++p)
+        if (((tag >> (2 * p)) & 3u) != 3u) c->x87_valid_mask |= 1u << p;
+    c->mmx_active = 0;
 }
+
 void rt_fnsave(CPU* c, uint64_t a)
 {
     rt_fnstenv(c, a);
-    ST32(a + 8, 0);
-    for (int i = 0; i < 8; i++) {
-        uint64_t m; uint16_t e;
-        F80S(c->st[(c->ftop + i) & 7], &m, &e);
+    for (int i = 0; i < 8; ++i) {
+        unsigned p = (c->ftop + (unsigned)i) & 7;
+        uint64_t m;
+        uint16_t e;
+        if (c->mmx_alias_mask & (1u << p)) {
+            m = c->mmx_data[p];
+            e = 0xFFFF;
+        } else {
+            F80S(c->st[p], &m, &e);
+        }
         ST64(a + 28 + 10ull * i, m);
         ST16(a + 36 + 10ull * i, e);
     }
-    c->ftop = 0; c->fsw = 0; c->fcw = 0x27F;
+    rt_x87_init(c);
 }
+
 void rt_frstor(CPU* c, uint64_t a)
 {
+    uint16_t tag = (uint16_t)LD16(a + 8);
     rt_fldenv(c, a);
-    for (int i = 0; i < 8; i++) c->st[(c->ftop + i) & 7] = F80B(LD64(a + 28 + 10ull * i), LD16(a + 36 + 10ull * i));
+    uint64_t m[8];
+    uint16_t e[8];
+    int all_mmx_markers = 1;
+    for (int i = 0; i < 8; ++i) {
+        m[i] = LD64(a + 28 + 10ull * i);
+        e[i] = (uint16_t)LD16(a + 36 + 10ull * i);
+        if (e[i] != 0xFFFF) all_mmx_markers = 0;
+    }
+    c->mmx_alias_mask = 0;
+    c->mmx_active = 0;
+    if (c->ftop == 0 && all_mmx_markers && (tag == 0 || tag == 0xFFFF)) {
+        for (int i = 0; i < 8; ++i) c->mmx_data[i] = m[i];
+        c->mmx_alias_mask = 0xFF;
+        c->x87_valid_mask = tag == 0 ? 0xFF : 0;
+        c->mmx_active = tag == 0;
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            unsigned p = (c->ftop + (unsigned)i) & 7;
+            if (e[i] == 0xFFFF) {
+                c->mmx_data[p] = m[i];
+                c->mmx_alias_mask |= 1u << p;
+            } else {
+                c->st[p] = F80B(m[i], e[i]);
+            }
+        }
+    }
 }
 
 void rt_cpuid(CPU* c)
@@ -1265,11 +1353,7 @@ void rt_cpuid(CPU* c)
     (void)sub;
     switch (leaf) {
     case 0: a = 7; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; break;
-    case 1: a = 0x000906EA; b = 0x00100800; cc = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23); d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 25) | (1u << 26);
-        /* 32-bit games probe MMX by running an MMX instruction under SEH; the lifter has no MMX registers, so the CPU
-           reports none and those games keep to their SSE and integer paths */
-        if (RT_G32) d &= ~(1u << 23);
-        break;
+    case 1: a = 0x000906EA; b = 0x00100800; cc = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23); d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 25) | (1u << 26); break;
     case 0x80000000: a = 0x80000008; break;
     case 0x80000001: cc = 1u << 5; d = (1u << 29); break;
     case 0x80000002: a = 0x4D534157; b = 0x50432034; cc = 0x00000055; break;
@@ -1437,8 +1521,32 @@ void rt_movs(CPU* c, int n, int rep)
 void rt_stos(CPU* c, int n, int rep)
 {
     uint64_t cnt = rep ? R(1) : 1;
-    if (n == 1 && !c->df) { if (cnt) memset(G2H(R(7)), (int)(uint8_t)R(0), (size_t)cnt); R(7) += cnt; }
-    else for (uint64_t i = 0; i < cnt; i++) { stn(R(7), accn(c, n), n); R(7) += c->df ? -n : n; }
+    if (n == 1 && !c->df) {
+        if (cnt) memset(G2H(R(7)), (int)(uint8_t)R(0), (size_t)cnt);
+        R(7) += cnt;
+    }
+#if !defined(UEW_THREADS)
+    else if (!c->df && n > 1 && n <= 8 && cnt <= (uint64_t)((size_t)-1) / (size_t)n) {
+        /* Non-overlapping doubling copies replicate STOSW/STOSD/STOSQ's element pattern in O(log count) calls.
+           Keep the scalar path for threaded builds so guest stores retain the runtime's volatile ordering. */
+        size_t total = (size_t)cnt * (size_t)n;
+        if (total) {
+            uint64_t dst = R(7);
+            stn(dst, accn(c, n), n);
+            uint8_t* p = G2H(dst);
+            size_t done = (size_t)n;
+            while (done < total) {
+                size_t chunk = done < total - done ? done : total - done;
+                memcpy(p + done, p, chunk);
+                done += chunk;
+            }
+        }
+        R(7) += (uint64_t)total;
+    }
+#endif
+    else {
+        for (uint64_t i = 0; i < cnt; i++) { stn(R(7), accn(c, n), n); R(7) += c->df ? -n : n; }
+    }
     if (rep) R(1) = 0;
 }
 
